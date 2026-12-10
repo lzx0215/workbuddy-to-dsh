@@ -34,6 +34,7 @@ import { homedir, userInfo, tmpdir, networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { authExpiryMs, isDshVaultAuth } from '../lib/workbuddy-auth.mjs';
 import { spawn } from 'node:child_process';
 import { waitDrain } from './wait-drain.mjs';
 import { applyPromotion, groupPromotions } from './promotions.mjs';
@@ -2369,24 +2370,27 @@ async function readStoredAuth() {
   }
   const raw = JSON.parse(readFileSync(AUTH_PATH, 'utf8'));
   const auth = raw.auth || {};
+  const dshVault = isDshVaultAuth(raw);
   if (!auth.accessToken) throw new Error('login file has no accessToken; sign in to the WorkBuddy desktop app first');
   // 密钥选择以本文件为基准：机器上多客户端并存时，优先用"写这份登录文件的
   // build"。文件被另一个 build 重写过 → 已缓存的密钥失效，重新挑。
-  wantedKeyId = fieldKeyIdOf(auth.accessToken) || fieldKeyIdOf(auth.refreshToken) || '';
+  wantedKeyId = fieldKeyIdOf(auth.accessToken) || (!dshVault && fieldKeyIdOf(auth.refreshToken)) || '';
   if (wantedKeyId && atRestKeyCache && atRestKeyId(atRestKeyCache) !== wantedKeyId) {
     atRestKeyCache = undefined;
   }
   const access = await openAuthField(auth.accessToken, 'accessToken');
-  const refresh = await openAuthField(auth.refreshToken, 'refreshToken');
+  // DSH saves rotated refresh tokens to its vault. Redeeming one here could invalidate its copy.
+  const refresh = dshVault ? '' : await openAuthField(auth.refreshToken, 'refreshToken');
   const claims = decodeJwt(access);
   const domain = auth.domain || claims.iss || '';
   const endpoint = EXPLICIT_ENDPOINT || pickUpstream(domain);
   const result = {
     source: 'desktop',
+    dshVault,
     access,
     refresh,
-    expiresAt: Number(auth.expiresAt || claims.exp * 1000 || 0),
-    refreshExpiresAt: Number(auth.refreshExpiresAt || 0),
+    expiresAt: authExpiryMs(auth.expiresAt) || authExpiryMs(claims.exp),
+    refreshExpiresAt: authExpiryMs(auth.refreshExpiresAt),
     userId: claims.sub || '',
     enterpriseId: claims.enterprise_id || '',
     tenantId: claims.tenant_id || claims.tenant || '',
@@ -2415,7 +2419,7 @@ async function readStoredAuth() {
    *
    * 只在**文件里的确实过期**时才用缓存：桌面端自己续期过说明它才是权威。
    */
-  return preferFreshDesktopAuth(result);
+  return dshVault ? result : preferFreshDesktopAuth(result);
 }
 
 function decodeJwt(token) {
@@ -4050,8 +4054,7 @@ async function credentialStatus() {
         : null,
     };
     if (status.effective.expired === true) {
-      status.effective.hint = 'workbuddy-bridge: upstream login expired — re-login in the '
-        + 'WorkBuddy desktop app (or use the plugin login in the panel), then retry';
+      status.effective.hint = expiredAuthHint(auth);
     }
   } catch (e) { status.error = String(e?.message || e).slice(0, 400); }
   // 读取凭据时才真正加载密钥：字段在对象字面量里可能还是空，这里补齐
@@ -4061,6 +4064,12 @@ async function credentialStatus() {
   status.fallbackReason = credentialStoreFallback;
   status.loginRegion = await suggestedLoginRegion();
   return status;
+}
+
+function expiredAuthHint(auth) {
+  if (auth.dshVault) return 'workbuddy-bridge: upstream login expired — renew the selected WorkBuddy account in DSH, then retry';
+  return 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy desktop app '
+    + '(or use the plugin login in the panel), then retry';
 }
 
 /**
@@ -12770,7 +12779,7 @@ async function readLocalAccounts() {
         userId,
         enterpriseId: String(claims.enterprise_id || ''),
         tenantId: String(claims.tenant_id || claims.tenant || ''),
-        expiresAt: Number(raw?.auth?.expiresAt || claims.exp * 1000 || 0),
+        expiresAt: authExpiryMs(raw?.auth?.expiresAt) || authExpiryMs(claims.exp),
         domain,
         endpoint: pickUpstream(domain),
         nickname,
@@ -14432,8 +14441,7 @@ async function handleRequest(req, res) {
             : false,
           ...(typeof a.expiresAt === 'number' && a.expiresAt > 0 && Date.now() >= a.expiresAt - 60_000
             ? {
-              hint: 'workbuddy-bridge: upstream login expired — re-login in the WorkBuddy desktop app '
-                + '(or use the plugin login in the panel), then retry',
+              hint: expiredAuthHint(a),
             }
             : {}),
           changedAt: authIdentity.changedAt ? new Date(authIdentity.changedAt).toISOString() : '',

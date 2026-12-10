@@ -106,13 +106,14 @@ function authFileFor(sub, domain = 'example.invalid', claims = {}) {
  * @param {object} [env] 额外环境变量
  * @param {object} [opts]
  * @param {object} [opts.auth] 写入登录文件的凭据（默认 FAKE_AUTH）。
+ * @param {string} [opts.authName] 登录文件名（默认 fake-auth.info）。
  *   `readStoredAuth()` 要求 `auth.accessToken` 存在；传 READABLE_FAKE_AUTH
  *   可让桥"读得到凭据"，从而走到抓目录 / 打上游那几步。
  * @returns {Promise<{baseUrl: string, dir: string, out: () => string, stop: () => Promise<void>}>}
  */
 async function startBridge(env = {}, opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'wb-bridge-test-'));
-  const authFile = join(dir, 'fake-auth.info');
+  const authFile = join(dir, opts.authName || 'fake-auth.info');
   writeFileSync(authFile, JSON.stringify(opts.auth || FAKE_AUTH));
 
   /*
@@ -573,6 +574,54 @@ test('桥：账本是本地文件，且不写使用者的那份', { timeout: 90_
     assert.ok(localLedger === join(bridge.dir, 'usage.jsonl'));
   } finally {
     await bridge.stop();
+    rmSync(bridge.dir, { recursive: true, force: true });
+  }
+});
+
+test('桥：使用 DSH vault 原文件，续期由 DSH 管理', { timeout: 30_000 }, async () => {
+  const upstream = await startStubUpstream();
+  const expiresAt = Math.floor(Date.now() / 1000) + 120;
+  const vault = {
+    version: 1,
+    accountId: 'fake-cn-account',
+    refreshedAtMs: Date.now(),
+    auth: { ...READABLE_FAKE_AUTH.auth, expiresAt },
+  };
+  const authName = 'fake-vault.json';
+  const bridge = await startBridge(
+    { CODEBUDDY_ENDPOINT: upstream.base, WORKBUDDY_CREDENTIAL_SOURCE: 'desktop' },
+    { auth: vault, authName },
+  );
+  const authFile = join(bridge.dir, authName);
+  const health = async () => {
+    const res = await fetch(bridge.baseUrl + '/health', { headers: auth, signal: AbortSignal.timeout(8000) });
+    assert.equal(res.status, 200);
+    return res.json();
+  };
+  try {
+    const before = await health();
+    assert.equal(before.auth.expiresAt, new Date(expiresAt * 1000).toISOString());
+    assert.equal(before.auth.expired, false);
+    const chat = await fetch(bridge.baseUrl + '/v1/chat/completions', {
+      method: 'POST',
+      headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'stub-model', messages: [{ role: 'user', content: 'test' }] }),
+      signal: AbortSignal.timeout(8000),
+    });
+    assert.equal(chat.status, 200);
+    assert.equal((await chat.json()).choices[0].message.content, 'ok');
+    assert.equal(upstream.refreshCalls, 0);
+    assert.deepEqual(JSON.parse(readFileSync(authFile, 'utf8')), vault);
+
+    const renewedUntil = expiresAt + 86_400;
+    writeFileSync(authFile, JSON.stringify({
+      ...vault,
+      auth: { ...vault.auth, accessToken: 'new-test-access-token', expiresAt: renewedUntil },
+    }));
+    assert.equal((await health()).auth.expiresAt, new Date(renewedUntil * 1000).toISOString());
+  } finally {
+    await bridge.stop();
+    await upstream.close();
     rmSync(bridge.dir, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,7 @@
  * 所有函数都只读凭据用于判定，绝不返回令牌明文。
  */
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import {
   defaultExecutableCandidates,
@@ -15,6 +15,7 @@ import {
   isEncryptedFieldWrapper,
   openEncryptedField,
 } from './atrest.mjs';
+import { authExpiryMs, isDshVaultAuth } from './workbuddy-auth.mjs';
 import { inspectClientInstalls } from './find-workbuddy.mjs';
 import config from '../config.mjs';
 import { effectiveAuthFile, readAccountAliases, readAccountOrder, readHiddenAccounts, readState, writeState } from './state.mjs';
@@ -530,7 +531,7 @@ export async function listAccountFiles() {
       entry.account = raw.account?.uin ? String(raw.account.uin) : '';
       entry.domain = auth.domain || '';
       entry.encrypted = isEncryptedFieldWrapper(auth.accessToken);
-      entry.expiresAt = Number(auth.expiresAt || 0);
+      entry.expiresAt = authExpiryMs(auth.expiresAt);
       entry.remainingMs = entry.expiresAt - Date.now();
       entry.modifiedAt = statSync(full).mtimeMs;
 
@@ -917,10 +918,11 @@ export function readBridgeLog(lines = 80, { currentOnly = false, file = config.p
 export async function credentialStatus() {
   const out = { files: [], active: null, error: null, authFile: effectiveAuthFile() };
 
-  const dir = join(effectiveAuthFile(), '..');
+  const dir = dirname(out.authFile);
+  const activeName = basename(out.authFile);
   let names = [];
   try {
-    names = readdirSync(dir).filter((f) => f.endsWith('.info'));
+    names = readdirSync(dir).filter((name) => name.endsWith('.info') || name === activeName);
   } catch (err) {
     out.error = `无法读取登录目录：${err.message}`;
     return out;
@@ -933,11 +935,11 @@ export async function credentialStatus() {
       const auth = raw.auth || {};
       out.files.push({
         name,
-        isActiveTarget: full === effectiveAuthFile(),
+        isActiveTarget: name === activeName,
         account: raw.account?.uin ? String(raw.account.uin) : '',
         domain: auth.domain || '',
         encrypted: isEncryptedFieldWrapper(auth.accessToken),
-        expiresAt: Number(auth.expiresAt || 0),
+        expiresAt: authExpiryMs(auth.expiresAt),
         modifiedAt: statSync(full).mtimeMs,
       });
     } catch {
@@ -946,34 +948,39 @@ export async function credentialStatus() {
   }
 
   try {
-    const raw = JSON.parse(readFileSync(effectiveAuthFile(), 'utf8'));
+    const raw = JSON.parse(readFileSync(out.authFile, 'utf8'));
     const field = raw.auth?.accessToken;
     const encrypted = isEncryptedFieldWrapper(field);
-    // 信封声明的 keyId（明文旧格式则无基准）
-    const fileKeyId = encrypted ? envelopeKeyId(field) || '' : '';
-
-    const candidates = defaultExecutableCandidates().filter((p) => p && existsSync(p));
-    if (candidates.length === 0) {
-      throw new Error('未找到 WorkBuddy 可执行文件（已探测默认位置并扫描常见安装目录）');
+    let fileKeyId = '';
+    let keyId = '';
+    let token = typeof field === 'string' ? field : '';
+    if (encrypted) {
+      fileKeyId = envelopeKeyId(field) || '';
+      const candidates = defaultExecutableCandidates().filter((p) => p && existsSync(p));
+      if (candidates.length === 0) {
+        throw new Error('未找到 WorkBuddy 可执行文件（已探测默认位置并扫描常见安装目录）');
+      }
+      // 以本文件信封的 keyId 为基准挑 build —— 机器上多客户端并存时必需
+      const { key } = await fetchKeyFor(candidates, fileKeyId);
+      keyId = deriveAtRestKeyId(key);
+      token = openEncryptedField(field, key);
     }
-    // 以本文件信封的 keyId 为基准挑 build —— 机器上多客户端并存时必需
-    const { key } = await fetchKeyFor(candidates, fileKeyId);
-    const keyId = deriveAtRestKeyId(key);
+    if (!token) throw new Error('登录文件缺少可用的 accessToken');
 
-    const token = encrypted ? openEncryptedField(field, key) : String(field || '');
     const claims = decodeJwtClaims(token);
-    const expiresAt = Number(raw.auth?.expiresAt || claims.exp * 1000 || 0);
+    const expiresAt = authExpiryMs(raw.auth?.expiresAt) || authExpiryMs(claims.exp);
     const accountId = raw.account?.uin ? String(raw.account.uin) : (claims.sub || '');
 
     out.active = {
       keyId,
-      envelopeKeyId: encrypted ? fileKeyId : keyId,
+      envelopeKeyId: fileKeyId,
       keyIdMatches: encrypted ? fileKeyId === keyId : true,
       encrypted,
+      dshVault: isDshVaultAuth(raw),
       account: accountId,
       userId: claims.sub || '',
       // 自定义名字：键与 listAccounts 同一套（uin → userId → 文件名）
-      alias: readAccountAliases()[accountId || String(effectiveAuthFile()).split(/[\\/]/).pop()] || '',
+      alias: readAccountAliases()[accountId || activeName] || '',
       domain: raw.auth?.domain || '',
       tokenLen: token.length,
       expiresAt,
@@ -1042,6 +1049,8 @@ export async function diagnose() {
   const health = await bridgeHealth();
   const credInfo = health.body?.credential;
   const pluginActive = credInfo?.source === 'plugin';
+  const cred = await credentialStatus();
+  const vaultActive = !pluginActive && cred.active?.dshVault;
   let pluginCredentialCount = 0;
   try { pluginCredentialCount = readdirSync(config.workbuddy.credentialDir).filter((f) => f.endsWith('.cred')).length; } catch { /* 目录不存在 */ }
 
@@ -1049,14 +1058,15 @@ export async function diagnose() {
   const clientInstall = describeClientInstall(exeCandidates);
   const noClient = exeCandidates.length === 0;
   push('exe', 'WorkBuddy 客户端',
-    pluginActive && noClient ? 'ok' : clientInstall.status,
-    pluginActive && noClient ? '未安装桌面端；当前使用插件登录' : clientInstall.detail,
-    pluginActive && noClient ? '' : clientInstall.hint);
+    (pluginActive || vaultActive) && noClient ? 'ok' : clientInstall.status,
+    vaultActive && noClient ? '当前使用 DSH 凭据' : pluginActive && noClient ? '未安装桌面端；当前使用插件登录' : clientInstall.detail,
+    (pluginActive || vaultActive) && noClient ? '' : clientInstall.hint);
 
   const dir = join(effectiveAuthFile(), '..');
   let names = [];
   try {
-    names = readdirSync(dir).filter((f) => f.endsWith('.info'));
+    const activeName = basename(cred.authFile);
+    names = readdirSync(dir).filter((f) => f.endsWith('.info') || f === activeName);
   } catch { /* 目录不存在 */ }
   push('authfiles', '登录文件',
     names.length === 0 ? (pluginActive ? 'ok' : 'fail') : names.length > 1 ? 'warn' : 'ok',
@@ -1067,7 +1077,6 @@ export async function diagnose() {
         ? '安装并登录 WorkBuddy 桌面端；或在 dsh 插件里使用「插件登录」'
         : ''));
 
-  const cred = await credentialStatus();
   if (pluginActive) {
     push('atrest', 'AtRest 密钥', 'ok', '不适用（当前使用插件登录）', '');
     push('token', '凭据解密', 'ok',
@@ -1079,12 +1088,12 @@ export async function diagnose() {
   } else {
     const a = cred.active;
     push('atrest', 'AtRest 密钥', a.keyIdMatches ? 'ok' : 'fail',
-      `keyId=${a.keyId}${a.keyIdMatches ? '（与信封一致）' : '（与信封不一致）'}`,
+      a.encrypted ? `keyId=${a.keyId}${a.keyIdMatches ? '（与信封一致）' : '（与信封不一致）'}` : '当前凭据可直接读取',
       a.keyIdMatches ? '' : '登录文件可能由另一个 build 写入（如国际版客户端）');
     const expired = a.remainingMs <= 0;
     push('token', '凭据解密', expired ? 'warn' : 'ok',
       `账号 ${a.account || '—'} · 剩余 ${humanDuration(a.remainingMs)}`,
-      expired ? '令牌已过期，请在桌面端重新登录' : '');
+      expired ? (vaultActive ? '令牌已过期，请在 DSH 中续期所选的 WorkBuddy 账号' : '令牌已过期，请在桌面端重新登录') : '');
   }
 
   /*

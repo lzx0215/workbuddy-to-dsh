@@ -92,6 +92,11 @@ copy .env.example .env
 | `WORKBUDDY_AUTH_DIR` | 平台默认 | 登录文件所在目录，仅在目录被移动时需要 |
 | `WORKBUDDY_CONTEXT_WINDOW` | 官方默认（多为 300000） | dsh 的上下文容量按模型解析。**推荐在插件「模型 → 详情 → 上下文窗口（Token）」里按模型单独调**（输入/输出改完自动保存；保存后下一轮请求按新预算解析，用量分母可能显示上一轮，发一条消息刷新；切换模型用该模型自己的预算；留空 = 自动，优先于本变量）；本变量作为面板选择「自动」时的桥端默认值，也用于不使用面板的其它 OpenAI 客户端。可钉到 `600000` / `1000000`（不超过模型上限）；不设置则用 `/v3/config` 的 `contextWindow.defaultLength` |
 
+已有 `dsh-connect-workbuddy` 登录时，可将 `WORKBUDDY_AUTH_FILE` 指向 DSH 数据目录下
+`workbuddy-vault/cn` 或 `workbuddy-vault/global` 中所选账号的 `.json` 文件。
+可将 `WORKBUDDY_CREDENTIAL_SOURCE` 设为 `desktop` 来固定使用登录文件这一路凭据。
+桥直接读取访问令牌，支持秒和毫秒两种到期时间。续期由 DSH 管理，桥会在文件更新后自动读取。
+
 ### 插件登录（第二条凭据来源）
 
 | 变量 | 默认值 | 说明 |
